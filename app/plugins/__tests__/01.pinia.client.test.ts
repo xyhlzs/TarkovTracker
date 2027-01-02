@@ -1,5 +1,6 @@
 import { flushPromises } from '@vue/test-utils';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { SupabaseCallbackPendingError } from '@/utils/supabaseAuth';
 import { createDeferred } from '#tests/test-helpers/createDeferred';
 const mocks = vi.hoisted(() => {
   const stop = vi.fn();
@@ -9,6 +10,7 @@ const mocks = vi.hoisted(() => {
     initializeProgressAuthority: vi.fn(),
     observeProgressAuthority: vi.fn(() => stop),
     recordLocalSave: vi.fn(),
+    logger: { error: vi.fn(), warn: vi.fn() },
   };
 });
 vi.mock('@/stores/tarkov/progressAuthority', () => ({
@@ -17,7 +19,7 @@ vi.mock('@/stores/tarkov/progressAuthority', () => ({
   observeProgressAuthority: mocks.observeProgressAuthority,
 }));
 vi.mock('@/stores/tarkov/progressSaveStatus', () => ({ recordLocalSave: mocks.recordLocalSave }));
-vi.mock('@/utils/logger', () => ({ logger: { error: vi.fn() } }));
+vi.mock('@/utils/logger', () => ({ logger: mocks.logger }));
 const runPlugin = async (
   supabase = {
     canStartGuestProgress: false,
@@ -61,6 +63,21 @@ describe('progress persistence plugin', () => {
     await setup;
     expect(mocks.initializeProgressAuthority).toHaveBeenCalledExactlyOnceWith('restored-user');
   });
+  it.each([new SupabaseCallbackPendingError(), new Error('exchange failed')])(
+    'installs persistence without activating progress or reporting a save failure for %s',
+    async (error) => {
+      const { use } = await runPlugin({
+        canStartGuestProgress: false,
+        ready: vi.fn().mockRejectedValue(error),
+        user: { id: null },
+      });
+      expect(mocks.initializeProgressAuthority).not.toHaveBeenCalled();
+      expect(mocks.recordLocalSave).not.toHaveBeenCalled();
+      expect(mocks.logger.warn).toHaveBeenCalledWith(expect.any(String), error);
+      expect(mocks.logger.error).not.toHaveBeenCalled();
+      expect(use).toHaveBeenCalledOnce();
+    }
+  );
   it('still activates and installs persistence when the observer cannot start', async () => {
     mocks.observeProgressAuthority.mockImplementationOnce(() => {
       throw new DOMException('denied', 'SecurityError');

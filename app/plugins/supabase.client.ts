@@ -108,6 +108,10 @@ const readOAuthCallbackCode = (): OAuthCallbackCode | null => {
   const code = searchParams.get('code');
   return code ? { code, flowId: searchParams.get('sb_flow_id') || undefined } : null;
 };
+const hasMatchingCallbackCode = (pending: OAuthCallbackCode): boolean => {
+  const active = readOAuthCallbackCode();
+  return active?.code === pending.code && active.flowId === pending.flowId;
+};
 const clearOAuthCallbackCode = () => {
   const url = new URL(window.location.href);
   url.searchParams.delete('code');
@@ -321,8 +325,49 @@ export default defineNuxtPlugin({
     // after sign-out cannot re-hydrate the pre-sign-out session.
     let authInvalidationToken = 0;
     let oauthCallbackCode = readOAuthCallbackCode();
-    /** True until the callback code's exchange settles, whether it succeeds or fails. */
+    let oauthCallbackGeneration = 0;
+    let oauthExchangePromise: Promise<void> | null = null;
+    let oauthRequest: AbortController | null = null;
+    /** True until the callback code's exchange settles or the user leaves the callback. */
     let oauthExchangePending = oauthCallbackCode !== null;
+    const clearOAuthCallbackState = () => {
+      oauthCallbackGeneration += 1;
+      oauthCallbackCode = null;
+      oauthExchangePromise = null;
+      oauthExchangePending = false;
+      authStorage?.revealStoredSession();
+      oauthRequest?.abort();
+    };
+    const reconcileActiveCallbackState = () => {
+      if (oauthCallbackCode && !hasMatchingCallbackCode(oauthCallbackCode)) {
+        clearOAuthCallbackState();
+      }
+    };
+    const requestUrl = (input: Parameters<typeof fetch>[0]): string =>
+      input instanceof Request ? input.url : String(input);
+    const combineAbortSignals = (
+      existing: AbortSignal | null | undefined,
+      signal: AbortSignal
+    ): AbortSignal =>
+      existing && typeof AbortSignal.any === 'function'
+        ? AbortSignal.any([existing, signal])
+        : signal;
+    // The SDK persists and broadcasts SIGNED_IN before exchangeCodeForSession returns.
+    // Stop an abandoned PKCE response before the SDK can apply it to a newer session.
+    const fetchForCallback: typeof fetch = async (input, init) => {
+      if (!oauthRequest || !requestUrl(input).endsWith('/token?grant_type=pkce')) {
+        return fetch(input, init);
+      }
+      const { signal } = oauthRequest;
+      signal.throwIfAborted();
+      const response = await fetch(input, {
+        ...init,
+        signal: combineAbortSignals(init?.signal, signal),
+      });
+      reconcileActiveCallbackState();
+      signal.throwIfAborted();
+      return response;
+    };
     const hasCodeQueryParam = currentSearchParams().has('code');
     const readStoredSessionHint = (): boolean | null => {
       try {
@@ -405,6 +450,23 @@ export default defineNuxtPlugin({
         isCurrent: () => version === authInvalidationToken && ownerId === user.id,
       };
     };
+    const clearFailedCallbackOnSignIn = (event: string, session: Session | null) => {
+      if (oauthCallbackCode && event === 'SIGNED_IN' && session) clearOAuthCallbackState();
+    };
+    const acceptAuthEvent = (event: string, session: Session | null) => {
+      reconcileActiveCallbackState();
+      // Another tab may announce the previous session before the code is exchanged.
+      if (oauthExchangePending && event !== 'SIGNED_OUT') return;
+      clearFailedCallbackOnSignIn(event, session);
+      handleAuthStateChange(event, session);
+    };
+    const installClientVisibility = (client: SupabaseClient) => {
+      if (!client.realtime) return;
+      const disposeVisibility = installRealtimeVisibility(client.realtime, () =>
+        readRealtimeSession(client)
+      );
+      if (import.meta.hot) import.meta.hot.dispose(disposeVisibility);
+    };
     const createSupabaseClient = async (): Promise<SupabaseClient> => {
       try {
         const { createClient } = await import('@supabase/supabase-js');
@@ -412,6 +474,7 @@ export default defineNuxtPlugin({
         const fencedStorage = createOwnerFencedAuthStorage(authStorageKey);
         if (oauthExchangePending) fencedStorage.hideStoredSession();
         const client = createClient(supabaseUrl, supabaseKey, {
+          global: { fetch: oauthExchangePending ? fetchForCallback : undefined },
           auth: {
             detectSessionInUrl: !hasCodeQueryParam,
             flowType: 'pkce',
@@ -422,19 +485,10 @@ export default defineNuxtPlugin({
           realtime: { worker: typeof Worker === 'function' },
         });
         authStorage = fencedStorage;
-        if (client.realtime) {
-          const disposeVisibility = installRealtimeVisibility(client.realtime, () =>
-            readRealtimeSession(client)
-          );
-          if (import.meta.hot) import.meta.hot.dispose(disposeVisibility);
-        }
+        installClientVisibility(client);
         supabaseClient = client;
         api.client = client;
-        client.auth.onAuthStateChange((event, session) => {
-          // Another tab may announce the previous session before the code is exchanged.
-          if (oauthExchangePending && event !== 'SIGNED_OUT') return;
-          handleAuthStateChange(event, session);
-        });
+        client.auth.onAuthStateChange(acceptAuthEvent);
         return client;
       } catch (error) {
         logger.error('[Supabase] Failed to initialize client', error);
@@ -521,15 +575,21 @@ export default defineNuxtPlugin({
       }
       return currentSession;
     };
-    let oauthExchangePromise: Promise<void> | null = null;
-    const exchangeOAuthCode = async ({ code, flowId }: OAuthCallbackCode) => {
-      if (!supabaseClient) {
-        throw new Error('Supabase client unavailable');
-      }
-      const result = await supabaseClient.auth.exchangeCodeForSession(
-        code,
-        flowId ? { flowId } : undefined
-      );
+    const exchangeOAuthCode = async (
+      client: SupabaseClient,
+      { code, flowId }: OAuthCallbackCode
+    ) => {
+      const generation = oauthCallbackGeneration;
+      const request = new AbortController();
+      oauthRequest = request;
+      const result = await client.auth
+        .exchangeCodeForSession(code, flowId ? { flowId } : undefined)
+        .finally(() => {
+          // The SDK may still be initializing when the user leaves the callback.
+          if (oauthRequest === request) oauthRequest = null;
+        });
+      reconcileActiveCallbackState();
+      if (generation !== oauthCallbackGeneration) return;
       if (result.error) {
         throw result.error;
       }
@@ -544,19 +604,23 @@ export default defineNuxtPlugin({
       }
       return readReadySession(supabaseClient);
     };
-    const consumeOAuthCallbackCode = async (): Promise<void> => {
+    const consumeOAuthCallbackCode = async (client: SupabaseClient): Promise<void> => {
+      reconcileActiveCallbackState();
       if (!oauthCallbackCode) return;
-      oauthExchangePromise ??= exchangeOAuthCode(oauthCallbackCode)
+      const generation = oauthCallbackGeneration;
+      oauthExchangePromise ??= exchangeOAuthCode(client, oauthCallbackCode)
         .then(() => {
-          oauthCallbackCode = null;
+          if (generation === oauthCallbackGeneration) oauthCallbackCode = null;
         })
         .finally(() => {
+          if (generation !== oauthCallbackGeneration) return;
           oauthExchangePending = false;
           authStorage?.revealStoredSession();
         });
       await oauthExchangePromise;
     };
     const ready = async (): Promise<Session | null> => {
+      reconcileActiveCallbackState();
       let pendingPhase: SupabaseCallbackPendingPhase = 'client_init';
       const session = await awaitWithSessionBudget(
         async () => {
@@ -564,9 +628,9 @@ export default defineNuxtPlugin({
             await ensureClientInitialized();
             return refreshFromStoredSession();
           }
-          await ensureClientCreated();
+          const client = await ensureClientCreated();
           pendingPhase = 'code_exchange';
-          await consumeOAuthCallbackCode();
+          await consumeOAuthCallbackCode(client);
           return currentSession;
         },
         () => currentSession,
@@ -577,17 +641,15 @@ export default defineNuxtPlugin({
     };
     const signInWithOAuth = async (
       provider: OAuthProvider,
-      options?: { skipBrowserRedirect?: boolean; redirectTo?: string }
+      options: { skipBrowserRedirect?: boolean; redirectTo?: string } = {}
     ) => {
-      await ensureClientInitialized();
-      if (!supabaseClient) {
-        throw new Error('Supabase client unavailable');
-      }
-      const { data, error } = await supabaseClient.auth.signInWithOAuth({
+      reconcileActiveCallbackState();
+      const client = await ensureClientCreated();
+      const { data, error } = await client.auth.signInWithOAuth({
         provider,
         options: {
-          skipBrowserRedirect: options?.skipBrowserRedirect,
-          redirectTo: options?.redirectTo || window.location.origin,
+          skipBrowserRedirect: options.skipBrowserRedirect,
+          redirectTo: options.redirectTo || window.location.origin,
         },
       });
       if (error) throw error;

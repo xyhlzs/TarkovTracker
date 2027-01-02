@@ -339,6 +339,54 @@
       window.location.href = url;
     }, 1500);
   };
+  const waitForOpenerSession = async (wasLoggedIn: boolean) => {
+    // An existing account must refresh even if loggedIn stays true across the switch.
+    if (wasLoggedIn) {
+      await $supabase.ready();
+      return;
+    }
+    if ($supabase.user.loggedIn) return;
+    let stop!: () => void;
+    const signedIn = new Promise<void>((resolve) => {
+      stop = watch(
+        () => $supabase.user.loggedIn,
+        (loggedIn) => {
+          if (loggedIn) resolve();
+        },
+        { flush: 'sync' }
+      );
+    });
+    activePopupCleanups.add(stop);
+    try {
+      await Promise.race([signedIn, $supabase.ready()]);
+    } finally {
+      stop();
+      activePopupCleanups.delete(stop);
+    }
+  };
+  const reportPopupRefreshError = (provider: OAuthProvider, error: unknown) => {
+    if (loginPageUnmounted) return;
+    logger.error('[Login] Failed to refresh session after popup auth', error);
+    showLoginErrorToast({ provider, error, stage: 'oauth_popup_opener_refresh' });
+  };
+  const finishPopupLogin = async (provider: OAuthProvider, wasLoggedIn: boolean) => {
+    try {
+      await waitForOpenerSession(wasLoggedIn);
+      if (loginPageUnmounted) return;
+      if (!$supabase.user.loggedIn) {
+        const error = new Error('Session was not established in the opener after popup success.');
+        showLoginErrorToast({ provider, error, stage: 'oauth_popup_opener_sync' });
+        return;
+      }
+      rememberSuccessfulSignIn(provider);
+      showLoginSuccessToast(provider);
+      const redirect = sanitizeInternalRedirect(route.query.redirect);
+      trackSupporterRedirect(redirect);
+      await navigateTo(redirect, { replace: true });
+    } catch (error) {
+      reportPopupRefreshError(provider, error);
+    }
+  };
   const openPopupOrRedirect = (
     url: string,
     provider: 'twitch' | 'discord' | 'google' | 'github'
@@ -346,6 +394,7 @@
     if (loginPageUnmounted) {
       return false;
     }
+    const wasLoggedIn = $supabase.user.loggedIn;
     const width = 600;
     const height = 700;
     const left = window.screenX + (window.outerWidth - width) / 2;
@@ -416,30 +465,7 @@
       trackPopupCallbacks((event.data as { callbackStages?: unknown }).callbackStages, provider);
       loading.value[provider] = false;
       cleanup();
-      try {
-        await $supabase.ready();
-        if (!$supabase.user.loggedIn) {
-          const error = new Error('Session was not established in the opener after popup success.');
-          showLoginErrorToast({
-            provider,
-            error,
-            stage: 'oauth_popup_opener_sync',
-          });
-          return;
-        }
-        rememberSuccessfulSignIn(provider);
-        showLoginSuccessToast(provider);
-        const redirect = sanitizeInternalRedirect(route.query.redirect);
-        trackSupporterRedirect(redirect);
-        await navigateTo(redirect, { replace: true });
-      } catch (error) {
-        logger.error('[Login] Failed to refresh session after popup auth', error);
-        showLoginErrorToast({
-          provider,
-          error,
-          stage: 'oauth_popup_opener_refresh',
-        });
-      }
+      await finishPopupLogin(provider, wasLoggedIn);
     };
     const pollTimer = window.setInterval(() => {
       if (loginPageUnmounted) {

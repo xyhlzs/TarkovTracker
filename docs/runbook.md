@@ -455,8 +455,9 @@ therefore cannot block the sign-in. The stored session becomes readable again if
 If session readiness fails, the card keeps the complete callback URL for a reload/retry and
 does not load the link or synchronize roles with a stale session.
 Callback readiness rejects after its time budget while the code exchange is still pending.
-An exchange failure remains visible to subsequent readiness callers until a page reload; a
-slow exchange that later succeeds can satisfy a later readiness call without exchanging twice.
+Readiness callers on the same callback URL share the exchange and any failure. A slow exchange
+can still succeed after a timeout. Leaving the callback URL discards a failed or timed-out
+exchange and restores access to stored sessions. A new sign-in also supersedes a failed exchange.
 The normal `/auth/callback` page retains its five-second session-settle allowance after a
 pending readiness timeout, awaiting confirmed callback readiness before reporting success.
 A restored session alone does not complete the callback or count as a successful login.

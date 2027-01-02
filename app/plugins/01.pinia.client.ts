@@ -6,11 +6,37 @@ import {
 } from '@/stores/tarkov/progressAuthority';
 import { recordLocalSave } from '@/stores/tarkov/progressSaveStatus';
 import { logger } from '@/utils/logger';
+import { SupabaseCallbackPendingError } from '@/utils/supabaseAuth';
+import type { SupabasePlugin } from '@/types/supabase-plugin';
 import type { Pinia } from 'pinia';
 let pinia: Pinia | undefined;
 function installPiniaPlugins(target: Pinia): void {
   // Install persistedstate plugin for automatic localStorage persistence
   target.use(piniaPluginPersistedstate);
+}
+async function canInitializeProgress(supabase: SupabasePlugin): Promise<boolean> {
+  // A cold guest needs local progress, not the background SDK/session read.
+  if (supabase.canStartGuestProgress) return true;
+  try {
+    await supabase.ready();
+    return true;
+  } catch (error) {
+    const reason =
+      error instanceof SupabaseCallbackPendingError
+        ? 'OAuth callback pending'
+        : 'Session unavailable';
+    logger.warn(`[PiniaPlugin] ${reason}, deferring progress activation`, error);
+    return false;
+  }
+}
+async function activateProgress(supabase: SupabasePlugin): Promise<void> {
+  if (!(await canInitializeProgress(supabase))) return;
+  try {
+    await initializeProgressAuthority(supabase.user.id || null);
+  } catch (error) {
+    logger.error('[PiniaPlugin] Progress authority unavailable', error);
+    recordLocalSave(false, 'unknown');
+  }
 }
 export default defineNuxtPlugin({
   name: 'progress-persistence',
@@ -27,14 +53,7 @@ export default defineNuxtPlugin({
     } catch (error) {
       logger.error('[PiniaPlugin] Progress observer unavailable', error);
     }
-    try {
-      // A cold guest needs local progress, not the background SDK/session read.
-      if (!supabase.canStartGuestProgress) await supabase.ready();
-      await initializeProgressAuthority(supabase.user.id || null);
-    } catch (error) {
-      logger.error('[PiniaPlugin] Progress authority unavailable', error);
-      recordLocalSave(false, 'unknown');
-    }
+    await activateProgress(supabase);
     // Get pinia instance from @pinia/nuxt module
     pinia = nuxtApp.$pinia as Pinia | undefined;
     if (!pinia) {

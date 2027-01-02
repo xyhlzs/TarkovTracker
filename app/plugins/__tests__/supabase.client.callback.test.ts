@@ -4,16 +4,17 @@
 import { mockNuxtImport } from '@nuxt/test-utils/runtime';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { toRaw } from 'vue';
+import { supabaseAuthStorageKey } from '@/utils/supabaseAuth';
 import type { SupabasePlugin } from '@/types/supabase-plugin';
+import { createDeferred } from '#tests/test-helpers/createDeferred';
 import '@supabase/supabase-js';
 const { loggerMock } = vi.hoisted(() => ({
   loggerMock: { debug: vi.fn(), error: vi.fn(), info: vi.fn(), warn: vi.fn() },
 }));
-mockNuxtImport('useRuntimeConfig', () => () => ({
-  public: { supabaseAnonKey: 'test-anon-key', supabaseUrl: 'https://test.supabase.co' },
-}));
+const config = { public: { supabaseAnonKey: 'test-anon-key', supabaseUrl: '' } };
+mockNuxtImport('useRuntimeConfig', () => () => config);
 vi.mock('@/utils/logger', () => ({ logger: loggerMock }));
-const STORAGE_KEY = 'sb-test-auth-token';
+const storageKey = () => supabaseAuthStorageKey(config.public.supabaseUrl);
 const CALLBACK_PATHS = [
   '/auth/callback?code=oauth-code',
   '/settings?discord_linked=1&code=oauth-code',
@@ -37,9 +38,9 @@ const jsonResponse = (body: unknown, status = 200) =>
   });
 const authError = (code: string) => jsonResponse({ code, message: code }, 400);
 const storeSession = (session: StoredSession) =>
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(session));
+  localStorage.setItem(storageKey(), JSON.stringify(session));
 const storedUserId = () =>
-  (JSON.parse(localStorage.getItem(STORAGE_KEY) ?? 'null') as StoredSession | null)?.user.id;
+  (JSON.parse(localStorage.getItem(storageKey()) ?? 'null') as StoredSession | null)?.user.id;
 type SdkAuth = {
   _notifyAllSubscribers: (event: string, session: unknown, broadcast: boolean) => Promise<void>;
 };
@@ -56,18 +57,21 @@ const announceFromAnotherTab = async (supabase: SupabasePlugin, session: StoredS
 describe('OAuth code callback with the real Supabase client', () => {
   const refresh = vi.fn<() => Promise<Response>>();
   const exchange = vi.fn<() => Promise<Response>>();
+  let activePlugin: SupabasePlugin;
   const startPlugin = async (path: string): Promise<SupabasePlugin> => {
     window.history.replaceState(null, '', path);
     const plugin = (await import('@/plugins/supabase.client')).default;
     const result = (await plugin.setup?.(
       {} as Parameters<NonNullable<typeof plugin.setup>>[0]
     )) as unknown as { provide: { supabase: SupabasePlugin } };
-    return result.provide.supabase;
+    activePlugin = result.provide.supabase;
+    return activePlugin;
   };
-  beforeEach(() => {
+  beforeEach(({ task }) => {
     vi.resetModules();
     localStorage.clear();
-    localStorage.setItem(`${STORAGE_KEY}-code-verifier`, JSON.stringify('verifier'));
+    config.public.supabaseUrl = `https://test-${task.id}.supabase.co`;
+    localStorage.setItem(`${storageKey()}-code-verifier`, JSON.stringify('verifier'));
     exchange
       .mockReset()
       .mockImplementation(async () => jsonResponse(createSession('callback-user', 3600)));
@@ -77,7 +81,8 @@ describe('OAuth code callback with the real Supabase client', () => {
       vi.fn((url: string) => (String(url).includes('grant_type=pkce') ? exchange() : refresh()))
     );
   });
-  afterEach(() => {
+  afterEach(async () => {
+    await toRaw(activePlugin.client).auth.dispose();
     vi.unstubAllGlobals();
     window.history.replaceState(null, '', '/');
   });
@@ -110,7 +115,37 @@ describe('OAuth code callback with the real Supabase client', () => {
     expect(storedUserId()).toBe('previous-user');
     const { data } = await toRaw(supabase.client).auth.getSession();
     expect(data.session?.user.id).toBe('previous-user');
-    await announceFromAnotherTab(supabase, createSession('popup-user', 3600));
+    const popupSession = createSession('popup-user', 3600);
+    storeSession(popupSession);
+    await announceFromAnotherTab(supabase, popupSession);
     expect(supabase.user.id).toBe('popup-user');
+    await expect(supabase.ready()).resolves.toEqual(popupSession);
+    expect(exchange).toHaveBeenCalledOnce();
+  });
+  it('reads the stored session again after leaving a failed callback', async () => {
+    exchange.mockImplementation(async () => authError('flow_state_expired'));
+    const previous = createSession('previous-user', 3600);
+    storeSession(previous);
+    const supabase = await startPlugin(CALLBACK_PATHS[0]!);
+    await expect(supabase.ready()).rejects.toMatchObject({ message: 'flow_state_expired' });
+    window.history.replaceState(null, '', '/login');
+    await expect(supabase.ready()).resolves.toEqual(previous);
+    expect(exchange).toHaveBeenCalledOnce();
+  });
+  it('prevents a late PKCE response from saving over another tab’s session', async () => {
+    const response = createDeferred<Response>();
+    exchange.mockReturnValue(response.promise);
+    const supabase = await startPlugin(CALLBACK_PATHS[1]!);
+    const pending = supabase.ready();
+    await vi.waitFor(() => expect(exchange).toHaveBeenCalledOnce());
+    window.history.replaceState(null, '', '/login');
+    const popupSession = createSession('popup-user', 3600);
+    storeSession(popupSession);
+    await announceFromAnotherTab(supabase, popupSession);
+    response.resolve(jsonResponse(createSession('abandoned-user', 3600)));
+    await pending;
+    expect(storedUserId()).toBe('popup-user');
+    expect(supabase.user.id).toBe('popup-user');
+    await expect(supabase.ready()).resolves.toEqual(popupSession);
   });
 });

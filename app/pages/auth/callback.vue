@@ -43,6 +43,20 @@
   const { showErrorToast, showSuccessToast } = useDiagnosticToast();
   const route = useRoute();
   let callbackStartedAt: number;
+  let unmounted = false;
+  // Hash settling, session verification and popup closing run in sequence.
+  let cancelActiveWait: (() => void) | undefined;
+  onBeforeUnmount(() => {
+    unmounted = true;
+    cancelActiveWait?.();
+  });
+  const scheduleCallback = (callback: () => void, delay: number, stop?: () => void) => {
+    const timer = window.setTimeout(callback, delay);
+    cancelActiveWait = () => {
+      window.clearTimeout(timer);
+      stop?.();
+    };
+  };
   const isPopupWindow = () => Boolean(window.opener && !window.opener.closed);
   const getCallbackDebugContext = (stage: string, extra?: CallbackDebugExtra) => {
     const searchParams = new URLSearchParams(window.location.search);
@@ -99,8 +113,9 @@
         'OAuth provider returned an error.',
     };
   };
-  const finalizeLoginTracking = (authenticated: boolean) => {
-    if (authenticated) {
+  const finalizeLoginTracking = (result: CallbackResult) => {
+    trackCallback(result.authenticated ? 'success' : result.failure);
+    if (result.authenticated) {
       trackLoginSucceeded();
       return;
     }
@@ -123,12 +138,12 @@
       let settled = false;
       let pendingPhase = initialPhase;
       const finish = (result: CallbackResult) => {
-        if (settled) return;
+        if (settled || unmounted) return;
         settled = true;
-        window.clearTimeout(timeoutId);
+        cancelActiveWait?.();
         resolve(result);
       };
-      const timeoutId = window.setTimeout(
+      scheduleCallback(
         () => finish(callbackTimeoutFailure(pendingPhase)),
         AUTH_SESSION_SETTLE_TIMEOUT_MS
       );
@@ -148,16 +163,17 @@
         }
       );
     });
-  const callbackReadinessFailure = (error: unknown) =>
-    error instanceof SupabaseCallbackPendingError
+  const callbackReadinessFailure = (error: unknown) => {
+    if (unmounted) return null;
+    return error instanceof SupabaseCallbackPendingError
       ? waitForPendingCallback(error.phase)
       : buildFailureResult('session_error', 'oauth_callback_ready', error);
+  };
   const waitForSessionSettle = (): Promise<CallbackResult> => {
     if ($supabase.user.loggedIn) return Promise.resolve({ authenticated: true });
     return new Promise((resolve) => {
       const finish = (value: CallbackResult) => {
-        stop();
-        window.clearTimeout(timeoutId);
+        cancelActiveWait?.();
         resolve(value);
       };
       const stop = watch(
@@ -166,36 +182,38 @@
           if (loggedIn) finish({ authenticated: true });
         }
       );
-      const timeoutId = window.setTimeout(() => {
-        finish(callbackTimeoutFailure('session_settle'));
-      }, AUTH_SESSION_SETTLE_TIMEOUT_MS);
+      scheduleCallback(
+        () => {
+          finish(callbackTimeoutFailure('session_settle'));
+        },
+        AUTH_SESSION_SETTLE_TIMEOUT_MS,
+        stop
+      );
     });
+  };
+  const verifyCallbackSession = async () => {
+    try {
+      await $supabase.ready();
+    } catch (error) {
+      return callbackReadinessFailure(error);
+    }
+    return unmounted ? null : waitForSessionSettle();
   };
   const waitForAuthenticatedSession = async () => {
     const callbackError = getCallbackError();
     if (callbackError) {
       return buildFailureResult(callbackError.failure, 'oauth_callback_error', callbackError);
     }
-    try {
-      if (!new URLSearchParams(window.location.search).has('code')) {
-        await new Promise((resolve) => {
-          setTimeout(resolve, AUTH_CALLBACK_HASH_SETTLE_TIMEOUT_MS);
-        });
-      }
-      await $supabase.ready();
-    } catch (error) {
-      return callbackReadinessFailure(error);
+    if (!new URLSearchParams(window.location.search).has('code')) {
+      await new Promise<void>((resolve) => {
+        scheduleCallback(resolve, AUTH_CALLBACK_HASH_SETTLE_TIMEOUT_MS);
+      });
     }
-    return waitForSessionSettle();
+    return unmounted ? null : verifyCallbackSession();
   };
-  onMounted(async () => {
-    callbackStartedAt = Date.now();
-    const isPopup = isPopupWindow();
-    trackCallback('arrived');
-    const result = await waitForAuthenticatedSession();
-    trackCallback(result.authenticated ? 'success' : result.failure);
-    finalizeLoginTracking(result.authenticated);
-    if (isPopup) {
+  const notifyOpenerWindow = (result: CallbackResult): boolean => {
+    if (!isPopupWindow()) return false;
+    try {
       const callbackStages = takePendingCallbacks();
       window.opener.postMessage(
         result.authenticated
@@ -208,12 +226,19 @@
             },
         window.location.origin
       );
-      setTimeout(() => {
-        window.close();
-      }, 200);
-      return;
+    } catch {
+      return false;
     }
-    await redirectAfterCallback(result);
+    scheduleCallback(() => window.close(), 200);
+    return true;
+  };
+  onMounted(async () => {
+    callbackStartedAt = Date.now();
+    trackCallback('arrived');
+    const result = await waitForAuthenticatedSession();
+    if (unmounted || !result) return;
+    finalizeLoginTracking(result);
+    if (!notifyOpenerWindow(result)) await redirectAfterCallback(result);
   });
   const redirectAfterCallback = async (result: CallbackResult) => {
     if (!result.authenticated) {

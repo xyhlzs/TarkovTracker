@@ -395,6 +395,62 @@ describe('auth callback page', () => {
       })
     );
   });
+  it.each(['closed', 'throws'])(
+    'redirects in the popup when its opener %s mid-callback',
+    async (mode) => {
+      const postMessage = installPopup();
+      const wrapper = mountPage();
+      await vi.advanceTimersByTimeAsync(500);
+      if (mode === 'closed') {
+        window.opener.closed = true;
+      } else {
+        postMessage.mockImplementation(() => {
+          throw new Error('opener unavailable');
+        });
+      }
+      mockState.isLoggedIn = true;
+      await flushPromises();
+      await vi.advanceTimersByTimeAsync(200);
+      expect(postMessage).toHaveBeenCalledTimes(mode === 'closed' ? 0 : 1);
+      expect(navigateToMock).toHaveBeenCalledWith('/dashboard', { replace: true });
+      expect(window.close).not.toHaveBeenCalled();
+      wrapper.unmount();
+    }
+  );
+  it.each(['hash', 'ready', 'pending', 'session'])(
+    'stops the %s wait on unmount',
+    async (phase) => {
+      const postMessage = installPopup();
+      const completion = createDeferred<undefined>();
+      if (phase === 'pending') readyMock.mockRejectedValueOnce(new SupabaseCallbackPendingError());
+      if (['pending', 'ready'].includes(phase)) {
+        readyMock.mockReturnValueOnce(completion.promise);
+      }
+      const wrapper = mountPage();
+      if (phase !== 'hash') await vi.advanceTimersByTimeAsync(500);
+      wrapper.unmount();
+      expect(vi.getTimerCount()).toBe(0);
+      completion.resolve(undefined);
+      await flushPromises();
+      expect(vi.getTimerCount()).toBe(0);
+      mockState.isLoggedIn = true;
+      await vi.advanceTimersByTimeAsync(6000);
+      expect(trackCallbackMock.mock.calls).toEqual([['arrived']]);
+      expect(navigateToMock).not.toHaveBeenCalled();
+      expect(postMessage).not.toHaveBeenCalled();
+      expect(window.close).not.toHaveBeenCalled();
+    }
+  );
+  it('cancels the scheduled popup close on unmount', async () => {
+    const postMessage = installPopup();
+    mockState.isLoggedIn = true;
+    const wrapper = mountPage();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(postMessage).toHaveBeenCalledOnce();
+    wrapper.unmount();
+    await vi.advanceTimersByTimeAsync(200);
+    expect(window.close).not.toHaveBeenCalled();
+  });
   it('waits for a delayed session before posting popup success', async () => {
     const postMessage = vi.fn();
     Object.defineProperty(window, 'opener', {

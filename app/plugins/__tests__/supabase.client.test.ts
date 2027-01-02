@@ -121,6 +121,13 @@ type CreatedAuthOptions = {
 };
 const createdAuthOptions = (): CreatedAuthOptions =>
   (mockCreateClient.mock.calls.at(-1)?.[2] as { auth: CreatedAuthOptions }).auth;
+const startCallbackPlugin = async () => {
+  const plugin = (await import('@/plugins/supabase.client')).default;
+  const result = (await plugin.setup?.(
+    {} as Parameters<NonNullable<typeof plugin.setup>>[0]
+  )) as unknown as SupabasePluginProvide;
+  return result.provide.supabase;
+};
 describe('supabase plugin', () => {
   beforeEach(() => {
     vi.resetModules();
@@ -194,7 +201,7 @@ describe('supabase plugin', () => {
     expect(supabase.user.loggedIn).toBe(false);
     expect(supabase.sessionHydrated).toBe(true);
   });
-  it('bounds readiness and auth actions when the initial session read never settles', async () => {
+  it('starts OAuth immediately while a stalled session read still bounds readiness', async () => {
     vi.useFakeTimers();
     try {
       const getSession = vi.fn(
@@ -211,17 +218,18 @@ describe('supabase plugin', () => {
       ) as Promise<SupabasePluginProvide | undefined>;
       await flushPlugin();
       await vi.advanceTimersByTimeAsync(8000);
-      const result = await setupPromise;
-      const readyPromise = result?.provide.supabase.ready();
-      const signInPromise = result?.provide.supabase.signInWithOAuth('github', {
+      const supabase = (await setupPromise)!.provide.supabase;
+      const readyPromise = supabase.ready();
+      const signInPromise = supabase.signInWithOAuth('github', {
         skipBrowserRedirect: true,
       });
+      await flushPlugin();
+      expect(signInWithOAuth).toHaveBeenCalledTimes(1);
+      await expect(signInPromise).resolves.toEqual({ provider: 'github', url: null });
       await vi.advanceTimersByTimeAsync(8000);
       await expect(readyPromise).resolves.toBeNull();
-      expect(result?.provide.supabase.sessionHydrated).toBe(false);
-      await expect(signInPromise).resolves.toEqual({ provider: 'github', url: null });
+      expect(supabase.sessionHydrated).toBe(false);
       expect(getSession).toHaveBeenCalledTimes(2);
-      expect(signInWithOAuth).toHaveBeenCalledTimes(1);
     } finally {
       vi.useRealTimers();
     }
@@ -488,22 +496,69 @@ describe('supabase plugin', () => {
             return stubAuthSubscription();
           },
         });
-        const plugin = (await import('@/plugins/supabase.client')).default;
-        const result = (await plugin.setup?.(
-          {} as Parameters<NonNullable<typeof plugin.setup>>[0]
-        )) as SupabasePluginProvide | undefined;
+        const supabase = await startCallbackPlugin();
         await flushPlugin();
-        await expect(result?.provide.supabase.ready()).rejects.toBe(exchangeError);
+        await expect(supabase.ready()).rejects.toBe(exchangeError);
         expect(window.location.search).toBe(path.slice(path.indexOf('?')));
-        expect(result?.provide.supabase.user.loggedIn).toBe(false);
-        await expect(result?.provide.supabase.ready()).rejects.toBe(exchangeError);
+        expect(supabase.user.loggedIn).toBe(false);
+        await expect(supabase.ready()).rejects.toBe(exchangeError);
         expect(readLastUsedSignIn()).toBeNull();
         expect(getSession).not.toHaveBeenCalled();
         expect(exchangeCodeForSession).toHaveBeenCalledTimes(1);
-        expect(result?.provide.supabase.user.loggedIn).toBe(false);
+        expect(supabase.user.loggedIn).toBe(false);
+        window.history.replaceState(null, '', '/login');
+        await expect(supabase.ready()).resolves.toEqual(staleSession);
+        expect(exchangeCodeForSession).toHaveBeenCalledTimes(1);
       } finally {
         sessionStorage.removeItem(STORAGE_KEYS.redirectSignInCandidate);
         window.history.replaceState(null, '', '/');
+      }
+    }
+  );
+  it.each(['auth event', 'sign-in'])(
+    'abandons a timed-out callback on the next %s',
+    async (entry) => {
+      vi.useFakeTimers();
+      const exchange = createDeferred<{ data: { session: ReturnType<typeof createSession> } }>();
+      try {
+        window.history.replaceState(null, '', '/auth/callback?code=old&sb_flow_id=first');
+        const session = createSession('popup-user');
+        const onAuthStateChange = vi.fn((_callback: MockAuthStateChangeCallback) =>
+          stubAuthSubscription()
+        );
+        mockAuthClient({
+          onAuthStateChange,
+          exchangeCodeForSession: () => exchange.promise,
+          getSession: async () => ({ data: { session } }),
+          signInWithOAuth: async () => ({ data: { provider: 'github' } }),
+        });
+        const supabase = await startCallbackPlugin();
+        const timedOut = expect(supabase.ready()).rejects.toMatchObject({ phase: 'code_exchange' });
+        await vi.advanceTimersByTimeAsync(8000);
+        await timedOut;
+        const { storage, storageKey } = createdAuthOptions();
+        expect(storage.getItem(storageKey)).toBeNull();
+        if (entry === 'sign-in') {
+          window.history.replaceState(null, '', '/login');
+          await supabase.signInWithOAuth('github');
+          expect(storage.getItem(storageKey)).toBe('token');
+        } else {
+          window.history.replaceState(null, '', '/auth/callback?code=old&sb_flow_id=second');
+        }
+        onAuthStateChange.mock.calls[0]![0]('SIGNED_IN', session);
+        expect(supabase.user.id).toBe('popup-user');
+        expect(storage.getItem(storageKey)).toBe('token');
+        await expect(supabase.ready()).resolves.toEqual(session);
+        window.history.replaceState(null, '', '/auth/callback?code=old&sb_flow_id=second');
+        stageRedirectSignIn('discord');
+        exchange.resolve({ data: { session: createSession('abandoned-user') } });
+        await flushPlugin();
+        expect(supabase.user.id).toBe('popup-user');
+        expect(window.location.search).toBe('?code=old&sb_flow_id=second');
+        expect(readLastUsedSignIn()).toBeNull();
+      } finally {
+        window.history.replaceState(null, '', '/');
+        vi.useRealTimers();
       }
     }
   );

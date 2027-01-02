@@ -2,18 +2,20 @@
 import { mockNuxtImport } from '@nuxt/test-utils/runtime';
 import { flushPromises, mount } from '@vue/test-utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { nextTick } from 'vue';
+import { nextTick, reactive } from 'vue';
 import LoginPage from '@/pages/login.vue';
 import { STORAGE_KEYS } from '@/utils/storageKeys';
 import type { OAuthProvider } from '@/composables/useOAuthLogin';
-const { authState, navigateToMock, supabaseMock } = vi.hoisted(() => {
+import { createDeferred } from '#tests/test-helpers/createDeferred';
+const { authState, navigateToMock, supabaseMock, logError } = vi.hoisted(() => {
   const authState = { loggedIn: false };
   return {
     authState,
+    logError: vi.fn(),
     navigateToMock: vi.fn(),
     supabaseMock: {
       isOfflineMode: false,
-      ready: async () => {},
+      ready: vi.fn<() => Promise<void>>(),
       user: authState,
       signInAsPreviewAccount: vi.fn().mockResolvedValue(undefined),
     },
@@ -26,6 +28,7 @@ mockNuxtImport('navigateTo', () => navigateToMock);
 mockNuxtImport('useRoute', () => () => ({ query: {} }));
 mockNuxtImport('useI18n', () => () => ({ t: (key: string) => key }));
 mockNuxtImport('useToast', () => () => ({ add: vi.fn() }));
+vi.mock('@/utils/logger', () => ({ logger: { error: logError, warn: vi.fn() } }));
 vi.mock('@/composables/useOAuthCallbackAnalytics', () => ({
   useOAuthCallbackAnalytics: () => ({ trackPopupCallbacks: vi.fn() }),
 }));
@@ -58,8 +61,28 @@ describe('last used sign-in badge', () => {
         },
       },
     });
+  const openPopup = async () => {
+    const popup = { closed: false, close: vi.fn() } as unknown as Window;
+    vi.spyOn(window, 'open').mockReturnValue(popup);
+    const wrapper = mountPage();
+    await wrapper.get('[aria-label="page.login.continue_github"]').trigger('click');
+    const succeed = async () => {
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          origin: window.location.origin,
+          source: popup,
+          data: { type: 'OAUTH_SUCCESS' },
+        })
+      );
+      await flushPromises();
+    };
+    return { wrapper, succeed };
+  };
   beforeEach(() => {
     authState.loggedIn = false;
+    logError.mockClear();
+    supabaseMock.user = authState;
+    supabaseMock.ready.mockReset().mockResolvedValue(undefined);
     supabaseMock.isOfflineMode = false;
     supabaseMock.signInAsPreviewAccount.mockClear();
     navigateToMock.mockClear();
@@ -102,23 +125,69 @@ describe('last used sign-in badge', () => {
     'stores a popup provider only with an authenticated session (%s)',
     async (authenticated) => {
       localStorage.setItem(STORAGE_KEYS.lastUsedSignIn, 'google');
-      const popup = { closed: false, close: vi.fn() } as unknown as Window;
-      vi.spyOn(window, 'open').mockReturnValue(popup);
-      const wrapper = mountPage();
-      await wrapper.get('[aria-label="page.login.continue_github"]').trigger('click');
+      const { wrapper, succeed } = await openPopup();
       expect(localStorage.getItem(STORAGE_KEYS.lastUsedSignIn)).toBe('google');
       authState.loggedIn = authenticated;
-      window.dispatchEvent(
-        new MessageEvent('message', {
-          origin: window.location.origin,
-          source: popup,
-          data: { type: 'OAUTH_SUCCESS' },
-        })
-      );
-      await flushPromises();
+      await succeed();
       expect(localStorage.getItem(STORAGE_KEYS.lastUsedSignIn)).toBe(
         authenticated ? 'github' : 'google'
       );
+      wrapper.unmount();
+    }
+  );
+  it('uses a broadcast received before popup success without waiting for readiness', async () => {
+    supabaseMock.ready.mockReturnValue(new Promise(() => {}));
+    const { wrapper, succeed } = await openPopup();
+    authState.loggedIn = true;
+    await succeed();
+    expect(supabaseMock.ready).not.toHaveBeenCalled();
+    expect(navigateToMock).toHaveBeenCalledOnce();
+    wrapper.unmount();
+  });
+  it('accepts a broadcast while waiting for readiness and ignores a late rejection', async () => {
+    supabaseMock.user = reactive({ loggedIn: false });
+    const ready = createDeferred<undefined>();
+    supabaseMock.ready.mockReturnValue(ready.promise);
+    const { wrapper, succeed } = await openPopup();
+    await succeed();
+    expect(supabaseMock.ready).toHaveBeenCalledOnce();
+    expect(navigateToMock).not.toHaveBeenCalled();
+    supabaseMock.user.loggedIn = true;
+    await flushPromises();
+    expect(navigateToMock).toHaveBeenCalledOnce();
+    ready.reject(new Error('stale session'));
+    await flushPromises();
+    expect(logError).not.toHaveBeenCalled();
+    expect(localStorage.getItem(STORAGE_KEYS.lastUsedSignIn)).toBe('github');
+    wrapper.unmount();
+  });
+  it('reports readiness rejection before a sign-in and ignores later broadcasts', async () => {
+    supabaseMock.user = reactive({ loggedIn: false });
+    const error = new Error('session unavailable');
+    supabaseMock.ready.mockRejectedValue(error);
+    const { wrapper, succeed } = await openPopup();
+    await succeed();
+    expect(logError).toHaveBeenCalledWith(expect.any(String), error);
+    supabaseMock.user.loggedIn = true;
+    await flushPromises();
+    expect(navigateToMock).not.toHaveBeenCalled();
+    expect(localStorage.getItem(STORAGE_KEYS.lastUsedSignIn)).toBeNull();
+    wrapper.unmount();
+  });
+  it.each([true, false])(
+    'waits for opener readiness without a new broadcast (logged in=%s)',
+    async (loggedIn) => {
+      authState.loggedIn = loggedIn;
+      const ready = createDeferred<undefined>();
+      supabaseMock.ready.mockReturnValue(ready.promise);
+      const { wrapper, succeed } = await openPopup();
+      await succeed();
+      expect(supabaseMock.ready).toHaveBeenCalledOnce();
+      expect(navigateToMock).not.toHaveBeenCalled();
+      authState.loggedIn = true;
+      ready.resolve(undefined);
+      await flushPromises();
+      expect(navigateToMock).toHaveBeenCalledOnce();
       wrapper.unmount();
     }
   );
